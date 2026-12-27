@@ -89,8 +89,8 @@ class S {
     'previewText': ['试听语音', 'Preview voice'],
     'repeatHelp': ['朗读次数 = 到点后把计时名称读出的遍数（1-10）',
         'Repeat = how many times the name is spoken (1-10)'],
-    'lockNote': ['锁屏 / 后台由系统通知提醒（文字 + 提示音）',
-        'Locked / background: system notification (text + sound)'],
+    'lockNote': ['锁屏 / 后台由系统播放该计时的名称语音铃声，同时显示文字通知',
+        'Locked / background: the system plays this countdown voice ringtone with a text alert'],
     'statusTimers': ['共 {n} 个倒计时', '{n} countdowns'],
     'statusRunning': ['运行中 {n} 个', '{n} running'],
     'statusGroups': ['已存 {g} 个类别 / {p} 个预设', '{g} groups / {p} presets'],
@@ -155,6 +155,17 @@ class S {
         'Voice unavailable; falling back to notification text + sound'],
     'voiceReady': ['语音播报：已开启（{n} 次）· 到点通知：已开启',
         'Voice on ({n} times) · notifications on'],
+    'ringtoneEnable': ['把名称做成该计时的铃声', 'Use name as this countdown ringtone'],
+    'ringtoneTimes': ['重复提醒次数', 'Repeat alerts'],
+    'ringtoneHelp': ['提前把「名称，时间到」合成一小段语音存进手机，到点时由系统当铃声播放；退出 App、锁屏、划掉进程都照常响。',
+        'The app records a short "name, time is up" clip in advance. The system plays it as the alert sound even when the app is closed or the phone is locked.'],
+    'ringtoneLimit': ['苹果限制：铃声须短于 30 秒、每次只播一遍、不能像系统倒计时那样无限循环；静音键和专注模式可能压掉声音。已用「重复提醒」近似多响几次（间隔 8 秒）。',
+        'iOS limits: sound must be under 30s, plays once, cannot loop like the Clock timer, and may be muted by the ring switch or Focus. Repeat alerts (8s apart) approximate a longer ring.'],
+    'makeRingtone': ['生成铃声', 'Make ringtone'],
+    'rebuildRingtones': ['重建全部铃声', 'Rebuild all ringtones'],
+    'hintRingtoneOk': ['铃声已生成', 'Ringtone ready'],
+    'hintRingtoneFail': ['铃声生成失败，仍用默认提示音', 'Could not make ringtone; default sound kept'],
+    'statusRingtone': ['语音铃声 {n} 个', '{n} voice ringtone(s)'],
   };
 
   /// 简单的 {占位符} 替换。

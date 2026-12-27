@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'core/core.dart';
 import 'i18n/strings.dart';
 import 'services/notifier.dart';
+import 'services/ringtone.dart';
 import 'services/settings.dart';
 import 'services/speaker.dart';
 import 'services/store.dart';
@@ -60,6 +61,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _allOpen = true;
   AppLifecycleState? _lifecycle;
   String _hint = '';
+  final Map<String, String> _ringtoneSig = {};
 
   @override
   void initState() {
@@ -135,7 +137,44 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (_) {
       // 存储不可用时不影响当前会话使用
     }
-    await Notifier.syncAll(_manager.items, sound: _settings.sound);
+    await _rebuildRingtones();
+    await Notifier.syncAll(
+      _manager.items,
+      sound: _settings.sound,
+      ringtone: _settings.voiceRingtone,
+      ringtoneTimes: _settings.ringtoneTimes,
+    );
+  }
+
+  /// 名称、界面语言或语音设置变化后，重新合成这个计时专属的通知铃声。
+  /// 用签名比对避免重复合成；合成失败时 Notifier 会自动回退默认提示音。
+  String _ringtoneSignature(Countdown c) =>
+      '${VoiceRingtone.textFor(c.name)}|${_speaker.locale}|'
+      '${_settings.rate.toStringAsFixed(2)}|${_settings.volume.toStringAsFixed(2)}';
+
+  Future<void> _rebuildRingtones({bool force = false}) async {
+    if (!_settings.voiceRingtone || !VoiceRingtone.supported) return;
+    final alive = <String>{};
+    for (final c in _manager.items) {
+      alive.add(c.id);
+      final sig = _ringtoneSignature(c);
+      if (!force && _ringtoneSig[c.id] == sig && VoiceRingtone.has(c.id)) {
+        continue;
+      }
+      final ok = await VoiceRingtone.build(
+        c.id,
+        c.name,
+        locale: _speaker.locale,
+        rate: _settings.rate,
+        volume: _settings.volume,
+      );
+      if (ok != null) _ringtoneSig[c.id] = sig;
+    }
+    final stale = _ringtoneSig.keys.where((id) => !alive.contains(id)).toList();
+    for (final id in stale) {
+      await VoiceRingtone.remove(id);
+      _ringtoneSig.remove(id);
+    }
   }
 
   @override
@@ -640,10 +679,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   // ---------- 设置 ----------
 
+  /// 手动强制重建全部铃声（设置页「重建全部铃声」用）。
+  Future<void> _forceRebuild() async {
+    _settings.voiceRingtone = true;
+    await _settings.save();
+    await _rebuildRingtones(force: true);
+    await _persist();
+    _say(VoiceRingtone.lastError == null ? 'hintRingtoneOk' : 'hintRingtoneFail');
+  }
+
+  /// 给单个计时重新生成铃声（列表下方「生成铃声」按钮）。
+  Future<void> _remakeRingtone(Countdown c) async {
+    _settings.voiceRingtone = true;
+    await _settings.save();
+    _ringtoneSig.remove(c.id);
+    await _persist();
+    _say(VoiceRingtone.has(c.id) ? 'hintRingtoneOk' : 'hintRingtoneFail');
+  }
+
   Future<void> _openSettings() async {
     final draft = await showDialog<AppSettings>(
       context: context,
-      builder: (_) => SettingsDialog(initial: _settings, speaker: _speaker),
+      builder: (_) => SettingsDialog(
+        initial: _settings,
+        speaker: _speaker,
+        onRebuild: _forceRebuild,
+      ),
     );
     if (draft == null || !mounted) return;
     _settings = draft;
@@ -949,6 +1010,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _smallBtn(S.t('reset'), c == null ? null : () => _resetTimer(c)),
           _smallBtn(S.t('rename'), c == null ? null : () => _renameTimer(c)),
           _smallBtn(S.t('delete'), c == null ? null : () => _removeTimer(c)),
+          _smallBtn(S.t('makeRingtone'),
+              c == null ? null : () => _remakeRingtone(c)),
           _smallBtn(S.t('clearDone'), _clearDone),
         ],
       ),
@@ -1113,6 +1176,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final groupsTxt = S.f('statusGroups', {'g': '$groupCount', 'p': '$itemCount'});
     final totalTxt = S.f('statusTotal', {'d': total});
     final willSpeak = S.t('statusWillSpeak');
+    final ringtoneTxt = S.f('statusRingtone', {'n': '${_ringtoneSig.length}'});
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -1125,7 +1189,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
           ),
           Text(
-            '$totalTxt  |  $voice  |  $willSpeak',
+            '$totalTxt  |  $voice  |  $willSpeak  |  $ringtoneTxt',
             style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
           ),
         ],
@@ -1136,10 +1200,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
 /// 提醒设置弹窗：语音、朗读次数、语速、音量、提示音、试听。
 class SettingsDialog extends StatefulWidget {
-  const SettingsDialog({super.key, required this.initial, required this.speaker});
+  const SettingsDialog({
+    super.key,
+    required this.initial,
+    required this.speaker,
+    required this.onRebuild,
+  });
 
   final AppSettings initial;
   final Speaker speaker;
+  final VoidCallback onRebuild;
 
   @override
   State<SettingsDialog> createState() => _SettingsDialogState();
@@ -1151,6 +1221,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
   late double _volume;
   late bool _sound;
   late String _voiceLang;
+  late bool _voiceRingtone;
+  late int _ringtoneTimes;
 
   @override
   void initState() {
@@ -1160,6 +1232,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
     _volume = widget.initial.volume;
     _sound = widget.initial.sound;
     _voiceLang = widget.initial.voiceLang;
+    _voiceRingtone = widget.initial.voiceRingtone;
+    _ringtoneTimes = widget.initial.ringtoneTimes;
   }
 
   AppSettings _draft() => AppSettings(
@@ -1169,6 +1243,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
         sound: _sound,
         autoStart: widget.initial.autoStart,
         voiceLang: _voiceLang,
+        voiceRingtone: _voiceRingtone,
+        ringtoneTimes: _ringtoneTimes,
       );
 
   @override
@@ -1231,6 +1307,40 @@ class _SettingsDialogState extends State<SettingsDialog> {
               value: _sound,
               onChanged: (v) => setState(() => _sound = v),
             ),
+            const Divider(height: 12),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(S.t('ringtoneEnable')),
+              value: _voiceRingtone,
+              onChanged: (v) => setState(() => _voiceRingtone = v),
+            ),
+            Row(
+              children: [
+                Text(S.t('ringtoneTimes')),
+                const SizedBox(width: 12),
+                DropdownButton<int>(
+                  value: _ringtoneTimes,
+                  items: [
+                    for (var i = 1; i <= 10; i++)
+                      DropdownMenuItem<int>(
+                          value: i, child: Text(S.zh ? '$i 次' : '$i x')),
+                  ],
+                  onChanged: (v) =>
+                      setState(() => _ringtoneTimes = v ?? _ringtoneTimes),
+                ),
+              ],
+            ),
+            TextButton.icon(
+              onPressed: widget.onRebuild,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: Text(S.t('rebuildRingtones')),
+            ),
+            Text(S.t('ringtoneHelp'),
+                style: const TextStyle(fontSize: 11, color: Color(0xFF666666))),
+            const SizedBox(height: 4),
+            Text(S.t('ringtoneLimit'),
+                style: const TextStyle(fontSize: 11, color: Color(0xFF666666))),
+            const Divider(height: 12),
             TextButton.icon(
               onPressed: () => widget.speaker.announce(
                   S.zh ? '试听' : 'Preview',
