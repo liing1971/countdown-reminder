@@ -690,11 +690,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   /// 给单个计时重新生成铃声（列表下方「生成铃声」按钮）。
   Future<void> _remakeRingtone(Countdown c) async {
+    if (!VoiceRingtone.supported) {
+      _say('ringtoneUnsupported');
+      return;
+    }
     _settings.voiceRingtone = true;
     await _settings.save();
     _ringtoneSig.remove(c.id);
     await _persist();
-    _say(VoiceRingtone.has(c.id) ? 'hintRingtoneOk' : 'hintRingtoneFail');
+    if (!mounted) return;
+    final ok = VoiceRingtone.has(c.id) && VoiceRingtone.lastError == null;
+    _say(ok ? 'hintRingtoneOk' : 'hintRingtoneFail');
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text(
+            ok ? S.f('hintRingtoneMade', {'name': c.name}) : S.t('hintRingtoneFail')),
+      ),
+    );
   }
 
   Future<void> _openSettings() async {
@@ -960,8 +973,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               children: [
                 Expanded(
                   flex: 3,
-                  child: Text(c.name,
-                      style: TextStyle(fontSize: 13, color: color)),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(c.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 13, color: color)),
+                      ),
+                      IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 26, minHeight: 26),
+                        iconSize: 17,
+                        tooltip: _ringtoneSig.containsKey(c.id)
+                            ? S.t('rebuildRingtones')
+                            : S.t('makeRingtone'),
+                        icon: Icon(
+                          _ringtoneSig.containsKey(c.id)
+                              ? Icons.music_note
+                              : Icons.music_note_outlined,
+                          color: _ringtoneSig.containsKey(c.id)
+                              ? Colors.indigo
+                              : Colors.grey,
+                        ),
+                        onPressed: () => _remakeRingtone(c),
+                      ),
+                    ],
+                  ),
                 ),
                 Expanded(
                   flex: 2,

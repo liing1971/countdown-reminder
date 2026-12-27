@@ -37,6 +37,19 @@ void main() {
     expect(AppSettings.clampRingtoneTimes(null), 3);
   });
 
+  testWidgets('每个计时名称旁都有生成铃声按钮', (WidgetTester tester) async {
+    await tester.pumpWidget(const MyApp());
+    await tester.enterText(find.byType(TextField).at(0), '加样');
+    await tester.enterText(find.byType(TextField).at(1), '05:00');
+    await tester.tap(find.text('添加'));
+    await tester.pump();
+    expect(find.byIcon(Icons.music_note_outlined), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.music_note_outlined));
+    await tester.pump();
+    expect(find.text('语音铃声目前只在 iPhone 上可用'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('设置页能开关语音铃声并调整重复提醒', (WidgetTester tester) async {
     await tester.pumpWidget(const MyApp());
     await tester.tap(find.byIcon(Icons.settings_outlined));

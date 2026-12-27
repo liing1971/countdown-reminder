@@ -165,6 +165,8 @@ class S {
     'rebuildRingtones': ['重建全部铃声', 'Rebuild all ringtones'],
     'hintRingtoneOk': ['铃声已生成', 'Ringtone ready'],
     'hintRingtoneFail': ['铃声生成失败，仍用默认提示音', 'Could not make ringtone; default sound kept'],
+    'hintRingtoneMade': ['已把「{name}」做成这个计时的铃声', 'Ringtone set for {name}'],
+    'ringtoneUnsupported': ['语音铃声目前只在 iPhone 上可用', 'Voice ringtones are currently iOS only'],
     'statusRingtone': ['语音铃声 {n} 个', '{n} voice ringtone(s)'],
   };
 
