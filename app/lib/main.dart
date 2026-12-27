@@ -3,8 +3,16 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/core.dart';
+import 'services/notifier.dart';
+import 'services/settings.dart';
+import 'services/speaker.dart';
+import 'services/store.dart';
 
-void main() => runApp(const MyApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Notifier.init();
+  runApp(const MyApp());
+}
 
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
@@ -30,35 +38,104 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final TimerManager _manager = TimerManager();
+  final Speaker _speaker = Speaker();
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _durationCtrl = TextEditingController(text: '05:00');
   final List<Countdown> _alertQueue = [];
   Timer? _ticker;
-  bool _autoStart = true;
+  AppSettings _settings = AppSettings();
+  bool _ready = false;
   bool _alertShowing = false;
+  AppLifecycleState? _lifecycle;
   String _hint = '';
+  String _serviceHint = '语音播报：正在准备…';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ticker = Timer.periodic(const Duration(milliseconds: 200), (_) => _onTick());
+    _init();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
     _nameCtrl.dispose();
     _durationCtrl.dispose();
     super.dispose();
   }
 
+  Future<void> _init() async {
+    try {
+      _settings = await AppSettings.load();
+    } catch (_) {
+      // 插件不可用时（如单测环境）保留默认设置
+    }
+    try {
+      await _speaker.init(rate: _settings.rate, volume: _settings.volume);
+    } catch (_) {
+      // 语音不可用则降级为通知文字 + 提示音
+    }
+    try {
+      _manager.restore(await LocalStore.loadTimers());
+    } catch (_) {
+      // 无历史数据或读取失败时从空列表开始
+    }
+    _alertQueue.addAll(_manager.tick()); // 冷启动按到期时间校准
+    await _persist();
+    if (!mounted) return;
+    setState(() {
+      _ready = true;
+      _lifecycle = WidgetsBinding.instance.lifecycleState;
+      _serviceHint = _hintForServices();
+    });
+    if (_alertQueue.isNotEmpty) _showNextAlert();
+  }
+
+  String _hintForServices() {
+    if (!Notifier.ready) return '语音播报：通知服务未开启';
+    if (!_speaker.ready) return '语音播报：中文语音不可用，已用通知文字 + 提示音';
+    return '语音播报：已开启（${_settings.repeat} 次）· 到点通知：已开启';
+  }
+
+  Future<void> _persist() async {
+    try {
+      await LocalStore.saveTimers(_manager.snapshot());
+    } catch (_) {
+      // 存储不可用时不影响当前会话使用
+    }
+    await Notifier.syncAll(_manager.items, sound: _settings.sound);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _lifecycle = state;
+    if (!_ready) return;
+    if (state == AppLifecycleState.resumed) {
+      _onTick(); // 从后台回来立即按绝对时间校准
+    } else if (state == AppLifecycleState.paused) {
+      _persist();
+    }
+  }
+
   void _onTick() {
+    if (!_ready) return;
     final finished = _manager.tick();
     if (finished.isNotEmpty) {
       _alertQueue.addAll(finished);
       _showNextAlert();
+      final foreground =
+          _lifecycle == null || _lifecycle == AppLifecycleState.resumed;
+      if (foreground) {
+        for (final c in finished) {
+          _speaker.announce(c.name, repeat: _settings.repeat);
+        }
+      }
+      _persist();
     }
     if (mounted) setState(() {});
   }
@@ -93,9 +170,10 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final c = _manager.add(_nameCtrl.text, secs);
-    if (_autoStart) c.start();
+    if (_settings.autoStart) c.start();
     _nameCtrl.clear();
     setState(() => _hint = '已添加「${c.name}」 ${formatDuration(secs)}');
+    _persist();
   }
 
   void _toggle(Countdown c) {
@@ -110,11 +188,26 @@ class _HomePageState extends State<HomePage> {
       }
     }
     setState(() {});
+    _persist();
   }
 
   void _clearDone() {
     final n = _manager.clearDone().length;
     setState(() => _hint = n == 0 ? '没有已完成的计时' : '已清除 $n 个已完成计时');
+    _persist();
+  }
+
+  Future<void> _openSettings() async {
+    final draft = await showDialog<AppSettings>(
+      context: context,
+      builder: (_) => SettingsDialog(initial: _settings, speaker: _speaker),
+    );
+    if (draft == null) return;
+    _settings = draft;
+    await _settings.save();
+    await _speaker.apply(rate: _settings.rate, volume: _settings.volume);
+    await _persist();
+    if (mounted) setState(() => _serviceHint = _hintForServices());
   }
 
   @override
@@ -124,6 +217,11 @@ class _HomePageState extends State<HomePage> {
       appBar: AppBar(
         title: const Text('多任务倒计时提醒'),
         actions: [
+          IconButton(
+            tooltip: '提醒设置',
+            onPressed: _openSettings,
+            icon: const Icon(Icons.settings_outlined),
+          ),
           IconButton(
             tooltip: '清空已完成',
             onPressed: _clearDone,
@@ -205,8 +303,11 @@ class _HomePageState extends State<HomePage> {
               children: [
                 const Text('添加后立即开始'),
                 Switch(
-                  value: _autoStart,
-                  onChanged: (v) => setState(() => _autoStart = v),
+                  value: _settings.autoStart,
+                  onChanged: (v) {
+                    setState(() => _settings.autoStart = v);
+                    _settings.save();
+                  },
                 ),
               ],
             ),
@@ -290,6 +391,7 @@ class _HomePageState extends State<HomePage> {
                   onPressed: () {
                     c.reset();
                     setState(() {});
+                    _persist();
                   },
                   icon: const Icon(Icons.restart_alt, size: 18),
                   label: const Text('重置'),
@@ -299,6 +401,7 @@ class _HomePageState extends State<HomePage> {
                   onPressed: () {
                     _manager.remove(c.id);
                     setState(() {});
+                    _persist();
                   },
                   icon: const Icon(Icons.delete_outline, size: 20),
                 ),
@@ -316,10 +419,113 @@ class _HomePageState extends State<HomePage> {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       color: const Color(0xFFF2F4F8),
       child: Text(
-        '共 ${_manager.items.length} 个倒计时，运行中 $runningCount 个'
-        '  |  语音播报 / 后台通知 / 预设库：后续阶段接入',
+        '共 ${_manager.items.length} 个倒计时，运行中 $runningCount 个  |  $_serviceHint',
         style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
       ),
+    );
+  }
+}
+
+/// 提醒设置弹窗：朗读次数、语速、音量、提示音、试听（对齐桌面版 F5 / F7）。
+class SettingsDialog extends StatefulWidget {
+  const SettingsDialog({super.key, required this.initial, required this.speaker});
+
+  final AppSettings initial;
+  final Speaker speaker;
+
+  @override
+  State<SettingsDialog> createState() => _SettingsDialogState();
+}
+
+class _SettingsDialogState extends State<SettingsDialog> {
+  late int _repeat;
+  late double _rate;
+  late double _volume;
+  late bool _sound;
+
+  @override
+  void initState() {
+    super.initState();
+    _repeat = widget.initial.repeat;
+    _rate = widget.initial.rate;
+    _volume = widget.initial.volume;
+    _sound = widget.initial.sound;
+  }
+
+  AppSettings _draft() => AppSettings(
+        repeat: _repeat,
+        rate: _rate,
+        volume: _volume,
+        sound: _sound,
+        autoStart: widget.initial.autoStart,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('提醒设置'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Text('朗读次数'),
+                const SizedBox(width: 12),
+                DropdownButton<int>(
+                  value: _repeat,
+                  items: [
+                    for (var i = 1; i <= 10; i++)
+                      DropdownMenuItem<int>(value: i, child: Text('$i 次')),
+                  ],
+                  onChanged: (v) => setState(() => _repeat = v ?? _repeat),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text('语速'),
+            Slider(
+              value: _rate,
+              min: 0.1,
+              max: 1.0,
+              onChanged: (v) => setState(() => _rate = v),
+            ),
+            const Text('音量'),
+            Slider(
+              value: _volume,
+              min: 0.0,
+              max: 1.0,
+              onChanged: (v) => setState(() => _volume = v),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('到点提示音'),
+              value: _sound,
+              onChanged: (v) => setState(() => _sound = v),
+            ),
+            TextButton.icon(
+              onPressed: () => widget.speaker.announce('试听', repeat: 1),
+              icon: const Icon(Icons.volume_up, size: 18),
+              label: const Text('试听语音'),
+            ),
+            const Text(
+              '锁屏 / 后台由系统通知提醒（文字 + 提示音）',
+              style: TextStyle(fontSize: 11, color: Color(0xFF666666)),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_draft()),
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }
