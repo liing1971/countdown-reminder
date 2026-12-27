@@ -1,0 +1,63 @@
+# 零费用路径 C：借 GitHub 免费 macOS 机器做出未签名 iPhone 安装包
+# 仓库必须是 Public（公开）；不需要 Apple 开发者账号，不需要证书
+name: ios-unsigned-ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ios-unsigned:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.4
+          cache: true
+
+      - name: Pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: Static analysis
+        working-directory: app
+        run: flutter analyze
+
+      - name: Unit tests
+        working-directory: app
+        run: flutter test
+
+      # --no-codesign 不需要任何 Apple 证书 / 开发者账号
+      # 若只生成配置没产出 Runner.app，则用 xcodebuild 兜底
+      - name: Build unsigned iOS app
+        working-directory: app
+        run: |
+          flutter build ios --release --no-codesign || true
+          if [ ! -d build/ios/iphoneos/Runner.app ]; then
+            flutter build ios --release --no-codesign --config-only
+            xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
+              -configuration Release -destination 'generic/platform=iOS' \
+              -derivedDataPath build/ios/iphoneos CODE_SIGNING_ALLOWED=NO
+            cp -R build/ios/iphoneos/Build/Products/Release-iphoneos/Runner.app build/ios/iphoneos/Runner.app
+          fi
+          test -d build/ios/iphoneos/Runner.app
+
+      - name: Pack unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R app/build/ios/iphoneos/Runner.app Payload/
+          zip -qry countdown-unsigned.ipa Payload
+          shasum -a 256 countdown-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: countdown-unsigned.ipa
+          retention-days: 7
