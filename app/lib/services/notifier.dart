@@ -5,6 +5,7 @@ import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 
 import '../core/core.dart' show Countdown, running;
+import '../i18n/strings.dart' show S;
 
 /// 系统级定时通知：App 退到后台、锁屏甚至被杀掉，仍由系统在到点弹出提醒。
 /// 锁屏中文语音按用户确认口径降级为「通知文字 + 提示音」。
@@ -86,8 +87,8 @@ class Notifier {
     try {
       await plugin.zonedSchedule(
         id: idOf(c.id),
-        title: '时间到',
-        body: '${c.name}，时间到',
+        title: S.t('notificationTitle'),
+        body: S.f('timeUpMsg', {'name': c.name}),
         scheduledDate: tz.TZDateTime.fromMillisecondsSinceEpoch(tz.local, ms),
         notificationDetails: NotificationDetails(
           android: AndroidNotificationDetails(

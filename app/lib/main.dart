@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/core.dart';
+import 'i18n/strings.dart';
 import 'services/notifier.dart';
 import 'services/settings.dart';
 import 'services/speaker.dart';
@@ -10,6 +14,7 @@ import 'services/store.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await S.load();
   await Notifier.init();
   runApp(const MyApp());
 }
@@ -20,7 +25,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '多任务倒计时提醒',
+      title: S.t('appTitle'),
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
@@ -43,14 +48,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Speaker _speaker = Speaker();
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _durationCtrl = TextEditingController(text: '05:00');
+  final TextEditingController _categoryCtrl = TextEditingController();
   final List<Countdown> _alertQueue = [];
+  final Set<String> _selected = {};
   Timer? _ticker;
   AppSettings _settings = AppSettings();
+  List<GroupMap> _groups = [];
+  String? _selectedTimerId;
   bool _ready = false;
   bool _alertShowing = false;
+  bool _allOpen = true;
   AppLifecycleState? _lifecycle;
   String _hint = '';
-  String _serviceHint = '语音播报：正在准备…';
 
   @override
   void initState() {
@@ -66,6 +75,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _ticker?.cancel();
     _nameCtrl.dispose();
     _durationCtrl.dispose();
+    _categoryCtrl.dispose();
     super.dispose();
   }
 
@@ -76,7 +86,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       // 插件不可用时（如单测环境）保留默认设置
     }
     try {
-      await _speaker.init(rate: _settings.rate, volume: _settings.volume);
+      await _speaker.init(
+        rate: _settings.rate,
+        volume: _settings.volume,
+        voiceLang: _settings.voiceLang,
+      );
     } catch (_) {
       // 语音不可用则降级为通知文字 + 提示音
     }
@@ -85,21 +99,34 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (_) {
       // 无历史数据或读取失败时从空列表开始
     }
+    await _loadGroups();
     _alertQueue.addAll(_manager.tick()); // 冷启动按到期时间校准
     await _persist();
     if (!mounted) return;
     setState(() {
       _ready = true;
       _lifecycle = WidgetsBinding.instance.lifecycleState;
-      _serviceHint = _hintForServices();
     });
     if (_alertQueue.isNotEmpty) _showNextAlert();
   }
 
-  String _hintForServices() {
-    if (!Notifier.ready) return '语音播报：通知服务未开启';
-    if (!_speaker.ready) return '语音播报：中文语音不可用，已用通知文字 + 提示音';
-    return '语音播报：已开启（${_settings.repeat} 次）· 到点通知：已开启';
+  Future<void> _loadGroups() async {
+    try {
+      final raw = await LocalStore.loadPresets();
+      if (raw != null && raw.isNotEmpty) {
+        _groups = normalizeGroups(jsonDecode(raw));
+      }
+    } catch (_) {
+      _groups = [];
+    }
+  }
+
+  Future<void> _persistGroups() async {
+    try {
+      await LocalStore.savePresets(jsonEncode(_groups));
+    } catch (_) {
+      // 存储失败不影响当前会话
+    }
   }
 
   Future<void> _persist() async {
@@ -147,12 +174,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('时间到'),
-        content: Text('${c.name}，时间到'),
+        title: Text(S.t('timeUp')),
+        content: Text(S.f('timeUpMsg', {'name': c.name})),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('知道了'),
+            child: Text(S.t('gotIt')),
           ),
         ],
       ),
@@ -161,19 +188,57 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (mounted && _alertQueue.isNotEmpty) _showNextAlert();
   }
 
-  void _add() {
-    final double secs;
+  void _say(String key, [Map<String, String>? args]) {
+    if (!mounted) return;
+    setState(() => _hint = args == null ? S.t(key) : S.f(key, args));
+  }
+
+  double? _currentDuration() {
     try {
-      secs = parseDuration(_durationCtrl.text);
+      return parseDuration(_durationCtrl.text);
     } catch (e) {
-      setState(() => _hint = e.toString());
-      return;
+      _say('invalidDuration');
+      return null;
     }
+  }
+
+  void _add() {
+    final secs = _currentDuration();
+    if (secs == null) return;
     final c = _manager.add(_nameCtrl.text, secs);
     if (_settings.autoStart) c.start();
     _nameCtrl.clear();
-    setState(() => _hint = '已添加「${c.name}」 ${formatDuration(secs)}');
+    _say('hintAdded');
+    _hint = '${S.t('hintAdded')} ${c.name} ${formatDuration(secs)}';
+    setState(() {});
     _persist();
+  }
+
+  String _categoryName() {
+    final t = _categoryCtrl.text.trim();
+    return t.isEmpty ? defaultGroup : t;
+  }
+
+  void _savePreset() {
+    final secs = _currentDuration();
+    if (secs == null) return;
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty) {
+      _say('hintNameEmpty');
+      return;
+    }
+    final incoming = <GroupMap>[
+      {
+        'name': _categoryName(),
+        'open': true,
+        'items': [
+          {'name': name, 'duration': secs},
+        ],
+      },
+    ];
+    _groups = mergeGroups(_groups, incoming);
+    _say('hintSavedPreset');
+    _persistGroups();
   }
 
   void _toggle(Countdown c) {
@@ -191,59 +256,462 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _persist();
   }
 
-  void _clearDone() {
-    final n = _manager.clearDone().length;
-    setState(() => _hint = n == 0 ? '没有已完成的计时' : '已清除 $n 个已完成计时');
+  void _resetTimer(Countdown c) {
+    c.reset();
+    setState(() {});
     _persist();
   }
+
+  void _removeTimer(Countdown c) {
+    _manager.remove(c.id);
+    if (_selectedTimerId == c.id) _selectedTimerId = null;
+    setState(() {});
+    _persist();
+  }
+
+  Future<void> _renameTimer(Countdown c) async {
+    final ctrl = TextEditingController(text: c.name);
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(S.t('renameTimerTitle')),
+        content: TextField(controller: ctrl, autofocus: true),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(S.t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: Text(S.t('save')),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (value == null || value.isEmpty || !mounted) return;
+    c.name = value;
+    setState(() {});
+    _persist();
+  }
+
+  void _clearDone() {
+    final n = _manager.clearDone().length;
+    _say(n == 0 ? 'hintNoDone' : 'hintCleared', {'n': '$n'});
+    _persist();
+  }
+
+  // ---------- 预设库 ----------
+
+  List<ItemMap> _itemsOf(GroupMap g) => (g['items'] as List).cast<ItemMap>();
+
+  bool _groupSelected(GroupMap g) => _selected.contains(g['id']);
+
+  void _toggleGroupSelection(GroupMap g) {
+    final id = g['id'] as String;
+    if (_groupSelected(g)) {
+      _selected.remove(id);
+    } else {
+      _selected.add(id);
+    }
+    setState(() {});
+  }
+
+  void _toggleItemSelection(GroupMap g, ItemMap it) {
+    final id = it['id'] as String;
+    if (_selected.contains(id)) {
+      _selected.remove(id);
+    } else {
+      _selected.add(id);
+    }
+    setState(() {});
+  }
+
+  void _selectAll() {
+    final all = _selected.length >= _groups.length && _groups.isNotEmpty;
+    _selected.clear();
+    if (!all) {
+      for (final g in _groups) {
+        _selected.add(g['id'] as String);
+      }
+    }
+    setState(() {});
+  }
+
+  void _foldAll() {
+    _allOpen = !_allOpen;
+    for (final g in _groups) {
+      g['open'] = _allOpen;
+    }
+    setState(() {});
+    _persistGroups();
+  }
+
+  void _batchAdd() {
+    final items = collectGroupItems(_groups, _selected);
+    if (items.isEmpty) {
+      _say('hintNoSelection');
+      return;
+    }
+    for (final it in items) {
+      final c = _manager.add(it['name'] as String, it['duration'] as double);
+      if (_settings.autoStart) c.start();
+    }
+    _selected.clear();
+    _say('hintBatchAdded', {'n': '${items.length}'});
+    _persist();
+  }
+
+  String _localError(String raw) {
+    return switch (raw) {
+      '名称不能为空' => S.t('invalidName'),
+      '已有同名类别' => S.t('duplicateGroup'),
+      '该类别下已有同名计时' => S.t('duplicateItem'),
+      '时长无效' => S.t('invalidDuration'),
+      '时长必须大于 0 且不超过 999 小时' => S.t('tooLong'),
+      '未找到该预设项' => S.t('notFound'),
+      _ => raw,
+    };
+  }
+
+  Future<void> _editSelected() async {
+    if (_selected.length != 1) {
+      _say('hintSelectOne');
+      return;
+    }
+    final id = _selected.first;
+    GroupMap? owner;
+    ItemMap? item;
+    bool isGroup = false;
+    for (final g in _groups) {
+      if (g['id'] == id) {
+        isGroup = true;
+        owner = g;
+        break;
+      }
+      for (final it in _itemsOf(g)) {
+        if (it['id'] == id) {
+          owner = g;
+          item = it;
+          break;
+        }
+      }
+      if (item != null) break;
+    }
+    if (owner == null) return;
+    final nameCtrl = TextEditingController(
+      text: (isGroup ? owner['name'] : item!['name']) as String,
+    );
+    final durCtrl = TextEditingController(
+      text: isGroup ? '' : formatDuration(item!['duration'] as double),
+    );
+    final result = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(S.t('editPreset')),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: InputDecoration(labelText: S.t('newName')),
+              ),
+              if (!isGroup)
+                TextField(
+                  controller: durCtrl,
+                  decoration: InputDecoration(labelText: S.t('newDuration')),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(S.t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop({
+              'name': nameCtrl.text.trim(),
+              'duration': durCtrl.text.trim(),
+            }),
+            child: Text(S.t('save')),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    durCtrl.dispose();
+    if (result == null || !mounted) return;
+    final res = updatePresetEntry(
+      _groups,
+      id,
+      name: result['name'],
+      duration: isGroup ? null : result['duration'],
+    );
+    if (!res.ok) {
+      _hint = _localError(res.error);
+      setState(() {});
+      return;
+    }
+    _groups = res.groups;
+    _selected.clear();
+    _hint = S.t('save');
+    setState(() {});
+    _persistGroups();
+  }
+
+  Future<void> _deleteSelected() async {
+    if (_selected.isEmpty) {
+      _say('hintNoSelection');
+      return;
+    }
+    final count = _selected.length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(S.t('delete')),
+        content: Text(S.f('deleteConfirm', {'n': '$count'})),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(S.t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(S.t('delete')),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final next = <GroupMap>[];
+    for (final g in _groups) {
+      if (_selected.contains(g['id'])) continue;
+      final items = _itemsOf(g)
+          .where((it) => !_selected.contains(it['id']))
+          .toList();
+      next.add({
+        'id': g['id'],
+        'name': g['name'],
+        'open': g['open'],
+        'items': items,
+      });
+    }
+    _groups = normalizeGroups(next);
+    _selected.clear();
+    _say('hintDeleted');
+    _persistGroups();
+  }
+
+  // ---------- 导入 / 导出 ----------
+
+  String _prettyJson() =>
+      const JsonEncoder.withIndent('  ').convert(_groups);
+
+  Future<void> _exportPresets() async {
+    final text = _prettyJson();
+    final ctrl = TextEditingController(text: text);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(S.t('exportTitle')),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(S.t('exportHelp'), style: const TextStyle(fontSize: 12)),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: ctrl,
+                  readOnly: true,
+                  maxLines: 6,
+                  style: const TextStyle(fontSize: 11),
+                  decoration: const InputDecoration(border: OutlineInputBorder()),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: text));
+              if (ctx.mounted) Navigator.of(ctx).pop();
+              _say('copied');
+            },
+            child: Text(S.t('copyJson')),
+          ),
+          FilledButton(
+            onPressed: () async {
+              Navigator.of(ctx).pop();
+              try {
+                await FilePicker.saveFile(
+                  fileName: 'presets.json',
+                  bytes: Uint8List.fromList(utf8.encode(text)),
+                  mimeType: 'application/json',
+                );
+                _say('hintExport');
+              } catch (_) {
+                _say('hintImportFailed');
+              }
+            },
+            child: Text(S.t('jsonFile')),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+  }
+
+  Future<void> _importFromText(String raw) async {
+    try {
+      final decoded = jsonDecode(raw);
+      final res = importGroups(_groups, decoded);
+      _groups = res.groups;
+      _selected.clear();
+      _say('hintImported', {'g': '${res.newGroups}', 'i': '${res.newItems}'});
+      _persistGroups();
+    } catch (_) {
+      _say('hintImportFailed');
+    }
+  }
+
+  Future<void> _importPresets() async {
+    final ctrl = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(S.t('importTitle')),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(S.t('importHelp'), style: const TextStyle(fontSize: 12)),
+              const SizedBox(height: 8),
+              TextField(
+                controller: ctrl,
+                maxLines: 5,
+                style: const TextStyle(fontSize: 11),
+                decoration: const InputDecoration(border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  try {
+                    final f = await FilePicker.pickFile(
+                      type: FileType.custom,
+                      allowedExtensions: ['json'],
+                    );
+                    if (f == null) return;
+                    final bytes = await f.readAsBytes();
+                    ctrl.text = utf8.decode(bytes);
+                    if (ctx.mounted) setState(() {});
+                  } catch (_) {
+                    // 取消或读取失败时保持文本框
+                  }
+                },
+                icon: const Icon(Icons.attach_file, size: 18),
+                label: Text(S.t('pickFile')),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(S.t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: Text(S.t('import')),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (text == null || text.trim().isEmpty || !mounted) return;
+    await _importFromText(text);
+  }
+
+  // ---------- 设置 ----------
 
   Future<void> _openSettings() async {
     final draft = await showDialog<AppSettings>(
       context: context,
       builder: (_) => SettingsDialog(initial: _settings, speaker: _speaker),
     );
-    if (draft == null) return;
+    if (draft == null || !mounted) return;
     _settings = draft;
     await _settings.save();
-    await _speaker.apply(rate: _settings.rate, volume: _settings.volume);
+    await _speaker.apply(
+      rate: _settings.rate,
+      volume: _settings.volume,
+      voiceLang: _settings.voiceLang,
+    );
     await _persist();
-    if (mounted) setState(() => _serviceHint = _hintForServices());
+    setState(() {});
   }
+
+  void _switchLanguage() {
+    S.set(S.zh ? AppLang.en : AppLang.zh);
+    _persist(); // 用新语言重排通知文案（后台执行，不阻塞切换）
+    if (mounted) setState(() {});
+  }
+
+  // ---------- 界面 ----------
 
   @override
   Widget build(BuildContext context) {
-    final runningCount = _manager.items.where((c) => c.state == running).length;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('多任务倒计时提醒'),
-        actions: [
-          IconButton(
-            tooltip: '提醒设置',
-            onPressed: _openSettings,
-            icon: const Icon(Icons.settings_outlined),
-          ),
-          IconButton(
-            tooltip: '清空已完成',
-            onPressed: _clearDone,
-            icon: const Icon(Icons.delete_sweep),
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          _buildInputCard(),
-          Expanded(child: _buildList()),
-          _buildStatusBar(runningCount),
-        ],
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(S.t('appTitle')),
+          actions: [
+            TextButton(
+              onPressed: _switchLanguage,
+              child: Text(
+                S.zh ? 'EN' : '中',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            IconButton(
+              tooltip: S.t('settings'),
+              onPressed: _openSettings,
+              icon: const Icon(Icons.settings_outlined),
+            ),
+          ],
+        ),
+        body: Column(
+          children: [
+            _buildInputCard(),
+            TabBar(
+              labelColor: Theme.of(context).colorScheme.primary,
+              tabs: [Tab(text: S.t('timerList')), Tab(text: S.t('presets'))],
+            ),
+            Expanded(
+              child: TabBarView(
+                children: [_buildTimerTab(), _buildPresetTab()],
+              ),
+            ),
+            _buildStatusBar(),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildInputCard() {
+    final categories = _groups.map((g) => g['name'] as String).toSet().toList();
     return Card(
-      margin: const EdgeInsets.all(12),
+      margin: const EdgeInsets.fromLTRB(10, 8, 10, 4),
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -253,24 +721,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   flex: 3,
                   child: TextField(
                     controller: _nameCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '计时名称',
-                      hintText: '例如：加样',
+                    decoration: InputDecoration(
+                      labelText: S.t('name'),
+                      hintText: S.t('nameHint'),
                       isDense: true,
-                      border: OutlineInputBorder(),
+                      border: const OutlineInputBorder(),
                     ),
                     onSubmitted: (_) => _add(),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 Expanded(
                   flex: 2,
                   child: TextField(
                     controller: _durationCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '时长',
+                    decoration: InputDecoration(
+                      labelText: S.t('duration'),
                       isDense: true,
-                      border: OutlineInputBorder(),
+                      border: const OutlineInputBorder(),
                     ),
                     onSubmitted: (_) => _add(),
                   ),
@@ -278,30 +746,72 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ],
             ),
             const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: TextField(
+                    controller: _categoryCtrl,
+                    decoration: InputDecoration(
+                      labelText: S.t('category'),
+                      isDense: true,
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                if (categories.isNotEmpty)
+                  SizedBox(
+                    width: 40,
+                    child: DropdownButton<String>(
+                      isExpanded: true,
+                      underline: const SizedBox.shrink(),
+                      icon: const Icon(Icons.arrow_drop_down),
+                      items: [
+                        DropdownMenuItem<String>(
+                          value: '',
+                          child: Text(S.t('noCategory'), style: const TextStyle(fontSize: 10)),
+                        ),
+                        for (final c in categories)
+                          DropdownMenuItem<String>(
+                            value: c,
+                            child: Text(c, style: const TextStyle(fontSize: 10)),
+                          ),
+                      ],
+                      onChanged: (v) => setState(() => _categoryCtrl.text = v ?? ''),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
             Wrap(
-              spacing: 6,
-              runSpacing: 4,
+              spacing: 5,
+              runSpacing: 2,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 for (final m in [1, 5, 10, 30])
                   ActionChip(
-                    label: Text('$m分'),
+                    visualDensity: VisualDensity.compact,
+                    label: Text(S.zh ? '$m分' : '${m}m'),
                     onPressed: () {
                       _durationCtrl.text = '$m:00';
                       setState(() {});
                     },
                   ),
-                const SizedBox(width: 4),
-                FilledButton.icon(
+                FilledButton(
                   onPressed: _add,
-                  icon: const Icon(Icons.add, size: 18),
-                  label: const Text('添加'),
+                  child: Text(S.t('add')),
+                ),
+                const SizedBox(width: 4),
+                OutlinedButton(
+                  onPressed: _savePreset,
+                  child: Text(S.t('savePreset')),
                 ),
               ],
             ),
             Row(
               children: [
-                const Text('添加后立即开始'),
+                Text(S.t('autoStart'), style: const TextStyle(fontSize: 12)),
                 Switch(
                   value: _settings.autoStart,
                   onChanged: (v) {
@@ -311,122 +821,320 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
               ],
             ),
+            Text(S.t('durationHelp'),
+                style: const TextStyle(color: Color(0xFF666666), fontSize: 11)),
             if (_hint.isNotEmpty)
-              Text(_hint, style: const TextStyle(color: Color(0xFF666666), fontSize: 12)),
-            const Text(
-              '时长支持 05:00 / 1:05:30 / 90 / 5m / 1h30m',
-              style: TextStyle(color: Color(0xFF666666), fontSize: 12),
-            ),
+              Text(_hint,
+                  style: const TextStyle(color: Colors.indigo, fontSize: 11)),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildList() {
-    if (_manager.items.isEmpty) {
-      return const Center(
-        child: Text('还没有倒计时，填好名称和时长后点「添加」'),
-      );
-    }
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      itemCount: _manager.items.length,
-      itemBuilder: (context, i) => _buildCard(_manager.items[i]),
+  Widget _buildTimerTab() {
+    return Column(
+      children: [
+        _tableHeader([
+          S.t('colName'),
+          S.t('colTotal'),
+          S.t('colRemaining'),
+          S.t('colStatus'),
+        ]),
+        Expanded(
+          child: _manager.items.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Text(S.t('emptyTimers'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Color(0xFF777777))),
+                  ),
+                )
+              : ListView.builder(
+                  itemCount: _manager.items.length,
+                  itemBuilder: (context, i) => _buildTimerRow(_manager.items[i]),
+                ),
+        ),
+        _timerActions(),
+      ],
     );
   }
 
-  Widget _buildCard(Countdown c) {
+  Widget _tableHeader(List<String> labels) {
+    return Container(
+      color: const Color(0xFFEDF0F7),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+      child: Row(
+        children: [
+          for (var i = 0; i < labels.length; i++)
+            Expanded(
+              flex: i == 0 ? 3 : 2,
+              child: Text(labels[i],
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _stateLabel(String state) => S.t(state);
+
+  Widget _buildTimerRow(Countdown c) {
+    final selected = _selectedTimerId == c.id;
     final left = c.remainingAt();
-    final ratio = c.duration <= 0 ? 0.0 : (1.0 - left / c.duration).clamp(0.0, 1.0);
-    final stateLabel = c.state == running
-        ? '运行中'
-        : c.state == done
-            ? '已完成'
-            : '已暂停';
-    final stateColor = c.state == running
-        ? Colors.indigo
-        : c.state == done
-            ? Colors.red
-            : Colors.grey;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+    final color = c.state == done
+        ? Colors.red
+        : c.state == running
+            ? Colors.indigo
+            : const Color(0xFF666666);
+    return Column(
+      children: [
+        InkWell(
+          onTap: () => setState(() => _selectedTimerId = selected ? null : c.id),
+          child: Container(
+            color: selected ? const Color(0xFFE8ECFA) : null,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+            child: Row(
               children: [
                 Expanded(
+                  flex: 3,
                   child: Text(c.name,
-                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                      style: TextStyle(fontSize: 13, color: color)),
                 ),
-                Text(stateLabel, style: TextStyle(color: stateColor, fontSize: 12)),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                Text(
-                  formatDuration(left),
-                  style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w600),
+                Expanded(
+                  flex: 2,
+                  child: Text(formatDuration(c.duration),
+                      style: TextStyle(fontSize: 12, color: color)),
                 ),
-                const Spacer(),
-                Text('总时长 ${formatDuration(c.duration)}',
-                    style: const TextStyle(color: Color(0xFF666666), fontSize: 12)),
-              ],
-            ),
-            const SizedBox(height: 6),
-            LinearProgressIndicator(value: ratio),
-            const SizedBox(height: 4),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton.icon(
-                  onPressed: () => _toggle(c),
-                  icon: Icon(c.state == running ? Icons.pause : Icons.play_arrow, size: 18),
-                  label: Text(c.state == running ? '暂停' : '开始'),
+                Expanded(
+                  flex: 2,
+                  child: Text(formatDuration(left),
+                      style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: color)),
                 ),
-                TextButton.icon(
-                  onPressed: () {
-                    c.reset();
-                    setState(() {});
-                    _persist();
-                  },
-                  icon: const Icon(Icons.restart_alt, size: 18),
-                  label: const Text('重置'),
-                ),
-                IconButton(
-                  tooltip: '删除',
-                  onPressed: () {
-                    _manager.remove(c.id);
-                    setState(() {});
-                    _persist();
-                  },
-                  icon: const Icon(Icons.delete_outline, size: 20),
+                Expanded(
+                  flex: 2,
+                  child: Text(_stateLabel(c.state),
+                      style: TextStyle(fontSize: 12, color: color)),
                 ),
               ],
             ),
-          ],
+          ),
         ),
+        if (selected && c.duration > 0)
+          LinearProgressIndicator(
+            value: (1.0 - left / c.duration).clamp(0.0, 1.0),
+            minHeight: 3,
+          ),
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  Widget _timerActions() {
+    final c = _selectedTimerId == null ? null : _manager.get(_selectedTimerId!);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: Wrap(
+        spacing: 4,
+        runSpacing: 2,
+        children: [
+          _smallBtn(
+            S.t(c != null && c.state == running ? 'pause' : 'start'),
+            c == null ? null : () => _toggle(c),
+          ),
+          _smallBtn(S.t('reset'), c == null ? null : () => _resetTimer(c)),
+          _smallBtn(S.t('rename'), c == null ? null : () => _renameTimer(c)),
+          _smallBtn(S.t('delete'), c == null ? null : () => _removeTimer(c)),
+          _smallBtn(S.t('clearDone'), _clearDone),
+        ],
       ),
     );
   }
 
-  Widget _buildStatusBar(int runningCount) {
+  Widget _smallBtn(String label, VoidCallback? onPressed) => OutlinedButton(
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+          minimumSize: const Size(0, 30),
+          visualDensity: VisualDensity.compact,
+          textStyle: const TextStyle(fontSize: 11),
+        ),
+        onPressed: onPressed,
+        child: Text(label),
+      );
+
+  Widget _buildPresetTab() {
+    return Column(
+      children: [
+        _tableHeader([S.t('presets'), '', S.t('duration'), S.t('totalLabel')]),
+        Expanded(
+          child: _groups.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Text(S.t('emptyPresets'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Color(0xFF777777))),
+                  ),
+                )
+              : ListView.builder(
+                  itemCount: _groups.length,
+                  itemBuilder: (context, i) => _buildGroupTile(_groups[i]),
+                ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Wrap(
+            spacing: 4,
+            runSpacing: 2,
+            children: [
+              _smallBtn(S.t('batchAdd'), _batchAdd),
+              _smallBtn(
+                  _selected.length >= _groups.length && _groups.isNotEmpty
+                      ? S.t('deselectAll')
+                      : S.t('selectAll'),
+                  _selectAll),
+              _smallBtn(_allOpen ? S.t('foldAll') : S.t('unfoldAll'), _foldAll),
+              _smallBtn(S.t('edit'), _editSelected),
+              _smallBtn(S.t('delete'), _deleteSelected),
+              _smallBtn(S.t('export'), _exportPresets),
+              _smallBtn(S.t('import'), _importPresets),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _groupTitle(GroupMap g) {
+    final name = g['name'] as String;
+    final label = name == defaultGroup ? S.t('uncategorized') : name;
+    return '$label (${_itemsOf(g).length})';
+  }
+
+  Widget _buildGroupTile(GroupMap g) {
+    final open = g['open'] != false;
+    final items = _itemsOf(g);
+    return Column(
+      children: [
+        InkWell(
+          onTap: () => _toggleGroupSelection(g),
+          child: Container(
+            color: const Color(0xFFF5F7FC),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            child: Row(
+              children: [
+                Checkbox(
+                  value: _groupSelected(g),
+                  visualDensity: VisualDensity.compact,
+                  onChanged: (_) => _toggleGroupSelection(g),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    g['open'] = !open;
+                    for (final x in _groups) {
+                      if (x['open'] == g['open']) _allOpen = g['open'] as bool;
+                    }
+                    setState(() {});
+                    _persistGroups();
+                  },
+                  icon: Icon(open ? Icons.expand_more : Icons.chevron_right,
+                      size: 20),
+                ),
+                Expanded(
+                  flex: 3,
+                  child: Text(_groupTitle(g),
+                      style: const TextStyle(
+                          fontSize: 13, fontWeight: FontWeight.w600)),
+                ),
+                Expanded(
+                  flex: 2,
+                  child: Text(formatDuration(sumGroupDuration(g)),
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(
+                          fontSize: 13,
+                          color: Colors.blue,
+                          fontWeight: FontWeight.bold)),
+                ),
+                const SizedBox(width: 6),
+              ],
+            ),
+          ),
+        ),
+        if (open)
+          for (final it in items)
+            InkWell(
+              onTap: () => _toggleItemSelection(g, it),
+              child: Padding(
+                padding: const EdgeInsets.only(left: 34, right: 8, top: 5, bottom: 5),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 30,
+                      child: Checkbox(
+                        value: _selected.contains(it['id']) || _groupSelected(g),
+                        visualDensity: VisualDensity.compact,
+                        onChanged: (_) => _toggleItemSelection(g, it),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 3,
+                      child: Text(it['name'] as String,
+                          style: const TextStyle(fontSize: 13)),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: Text(formatDuration(it['duration'] as double),
+                          textAlign: TextAlign.right,
+                          style: const TextStyle(
+                              fontSize: 12, color: Color(0xFF555555))),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  Widget _buildStatusBar() {
+    final runningCount = _manager.items.where((c) => c.state == running).length;
+    final groupCount = _groups.length;
+    final itemCount = countGroupItems(_groups);
+    final total = formatDuration(sumAllGroupDurations(_groups));
+    final voice = _speaker.ready ? S.t('statusVoiceOk') : S.t('statusVoiceNo');
+    final timersTxt = S.f('statusTimers', {'n': '${_manager.items.length}'});
+    final runningTxt = S.f('statusRunning', {'n': '$runningCount'});
+    final groupsTxt = S.f('statusGroups', {'g': '$groupCount', 'p': '$itemCount'});
+    final totalTxt = S.f('statusTotal', {'d': total});
+    final willSpeak = S.t('statusWillSpeak');
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       color: const Color(0xFFF2F4F8),
-      child: Text(
-        '共 ${_manager.items.length} 个倒计时，运行中 $runningCount 个  |  $_serviceHint',
-        style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '$timersTxt，$runningTxt  |  $groupsTxt',
+            style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
+          ),
+          Text(
+            '$totalTxt  |  $voice  |  $willSpeak',
+            style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
+          ),
+        ],
       ),
     );
   }
 }
 
-/// 提醒设置弹窗：朗读次数、语速、音量、提示音、试听（对齐桌面版 F5 / F7）。
+/// 提醒设置弹窗：语音、朗读次数、语速、音量、提示音、试听。
 class SettingsDialog extends StatefulWidget {
   const SettingsDialog({super.key, required this.initial, required this.speaker});
 
@@ -442,6 +1150,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
   late double _rate;
   late double _volume;
   late bool _sound;
+  late String _voiceLang;
 
   @override
   void initState() {
@@ -450,6 +1159,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     _rate = widget.initial.rate;
     _volume = widget.initial.volume;
     _sound = widget.initial.sound;
+    _voiceLang = widget.initial.voiceLang;
   }
 
   AppSettings _draft() => AppSettings(
@@ -458,12 +1168,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
         volume: _volume,
         sound: _sound,
         autoStart: widget.initial.autoStart,
+        voiceLang: _voiceLang,
       );
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('提醒设置'),
+      title: Text(S.t('settings')),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -471,27 +1182,43 @@ class _SettingsDialogState extends State<SettingsDialog> {
           children: [
             Row(
               children: [
-                const Text('朗读次数'),
+                Text(S.t('voiceLang')),
+                const SizedBox(width: 12),
+                DropdownButton<String>(
+                  value: _voiceLang,
+                  items: [
+                    DropdownMenuItem(value: 'auto', child: Text(S.t('autoChinese'))),
+                    DropdownMenuItem(value: 'zh', child: Text(S.t('chinese'))),
+                    DropdownMenuItem(value: 'en', child: Text(S.t('english'))),
+                  ],
+                  onChanged: (v) => setState(() => _voiceLang = v ?? 'auto'),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                Text(S.t('repeat')),
                 const SizedBox(width: 12),
                 DropdownButton<int>(
                   value: _repeat,
                   items: [
                     for (var i = 1; i <= 10; i++)
-                      DropdownMenuItem<int>(value: i, child: Text('$i 次')),
+                      DropdownMenuItem<int>(
+                          value: i, child: Text(S.zh ? '$i 次' : '$i x')),
                   ],
                   onChanged: (v) => setState(() => _repeat = v ?? _repeat),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            const Text('语速'),
+            const SizedBox(height: 6),
+            Text(S.t('rate')),
             Slider(
               value: _rate,
               min: 0.1,
               max: 1.0,
               onChanged: (v) => setState(() => _rate = v),
             ),
-            const Text('音量'),
+            Text(S.t('volume')),
             Slider(
               value: _volume,
               min: 0.0,
@@ -500,30 +1227,32 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('到点提示音'),
+              title: Text(S.t('beep')),
               value: _sound,
               onChanged: (v) => setState(() => _sound = v),
             ),
             TextButton.icon(
-              onPressed: () => widget.speaker.announce('试听', repeat: 1),
+              onPressed: () => widget.speaker.announce(
+                  S.zh ? '试听' : 'Preview',
+                  repeat: 1),
               icon: const Icon(Icons.volume_up, size: 18),
-              label: const Text('试听语音'),
+              label: Text(S.t('previewText')),
             ),
-            const Text(
-              '锁屏 / 后台由系统通知提醒（文字 + 提示音）',
-              style: TextStyle(fontSize: 11, color: Color(0xFF666666)),
-            ),
+            Text(S.t('repeatHelp'),
+                style: const TextStyle(fontSize: 11, color: Color(0xFF666666))),
+            Text(S.t('lockNote'),
+                style: const TextStyle(fontSize: 11, color: Color(0xFF666666))),
           ],
         ),
       ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
+          child: Text(S.t('cancel')),
         ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(_draft()),
-          child: const Text('保存'),
+          child: Text(S.t('save')),
         ),
       ],
     );
